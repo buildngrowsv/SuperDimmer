@@ -84,6 +84,9 @@ final class UpdateChecker {
     /// When true, checks version-beta.json instead of version.json
     private let betaChannelKey = "updateChannelBeta"
     
+    /// Only the latest request may present a result or update the check date.
+    private var pendingCheck: UUID?
+
     // MARK: - Beta Channel
     
     /// Whether user has opted into beta updates
@@ -159,7 +162,7 @@ final class UpdateChecker {
     /// Called from SuperDimmerApp.init() or AppDelegate.applicationDidFinishLaunching
     /// Shows alert only if update is available (silent if up to date)
     func checkForUpdatesAutomatically() {
-        guard shouldCheckNow() else {
+        guard pendingCheck == nil, shouldCheckNow() else {
             print("⏱️ UpdateChecker: Skipping automatic check - checked recently (within 24 hours)")
             return
         }
@@ -216,79 +219,52 @@ final class UpdateChecker {
     ///                                 (used for manual checks so user gets feedback)
     private func checkForUpdates(showUpToDateAlert: Bool) {
         let feedURL = currentVersionURL
-        let channel = isBetaChannelEnabled ? "beta" : "stable"
-        print("   Fetching \(feedURL.lastPathComponent) from \(feedURL.absoluteString) [channel: \(channel)]")
-        
-        // Create URL request with cache-busting to always get fresh data
-        // Without this, URLSession might return cached version.json
+        let checkID = UUID()
+        pendingCheck = checkID
+
         var request = URLRequest(url: feedURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 10  // Fail fast if server unreachable
-        
-        // Fetch version.json asynchronously
+        request.timeoutInterval = 10
+
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            
-            // Handle network errors
-            if let error = error {
-                print("   ❌ Network error: \(error.localizedDescription)")
-                if showUpToDateAlert {
-                    // For manual checks, show error to user
-                    DispatchQueue.main.async {
-                        self?.showErrorAlert(error: error)
+            DispatchQueue.main.async {
+                guard let self, self.pendingCheck == checkID else { return }
+                self.pendingCheck = nil
+
+                func fail(_ message: String) {
+                    if showUpToDateAlert {
+                        self.showCheckFailure(message)
                     }
                 }
-                return
-            }
-            
-            // Validate HTTP response
-            if let httpResponse = response as? HTTPURLResponse {
-                print("   HTTP \(httpResponse.statusCode)")
-                guard httpResponse.statusCode == 200 else {
-                    print("   ❌ Server returned error status")
+
+                guard feedURL == self.currentVersionURL else {
+                    fail("The update channel changed. Check again for the selected channel.")
                     return
                 }
-            }
-            
-            // Parse JSON
-            guard let data = data else {
-                print("   ❌ No data received")
-                return
-            }
-            
-            guard let remoteVersion = try? JSONDecoder().decode(VersionInfo.self, from: data) else {
-                print("   ❌ Failed to parse version.json - may be malformed")
-                return
-            }
-            
-            // Update last check date in UserDefaults
-            // This enables the 24-hour throttling for automatic checks
-            UserDefaults.standard.set(Date(), forKey: self?.lastCheckKey ?? "")
-            
-            // Get current version from Info.plist
-            let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-            let currentBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
-            
-            print("   📱 Current version: \(currentVersion) (build \(currentBuild))")
-            print("   🌐 Remote version:  \(remoteVersion.version) (build \(remoteVersion.build))")
-            
-            // Compare versions using numeric comparison
-            // This properly handles version strings like "1.10.0" > "1.9.0"
-            if self?.isNewer(remoteVersion.version, than: currentVersion) == true {
-                print("   ✨ Update available: \(remoteVersion.version)")
-                DispatchQueue.main.async {
-                    self?.showUpdateAlert(version: remoteVersion, currentVersion: currentVersion)
+                if let error {
+                    fail(error.localizedDescription)
+                    return
                 }
-            } else {
-                print("   ✅ App is up to date")
-                if showUpToDateAlert {
-                    DispatchQueue.main.async {
-                        self?.showUpToDateAlert(currentVersion: currentVersion)
-                    }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                    fail("The update server is unavailable. Please try again later.")
+                    return
+                }
+                guard let data, let remote = try? JSONDecoder().decode(VersionInfo.self, from: data) else {
+                    fail("SuperDimmer couldn’t read the update information. Please try again later.")
+                    return
+                }
+
+                UserDefaults.standard.set(Date(), forKey: self.lastCheckKey)
+                let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+                if self.isNewer(remote.version, than: current) {
+                    self.showUpdateAlert(version: remote, currentVersion: current)
+                } else if showUpToDateAlert {
+                    self.showUpToDateAlert(currentVersion: current)
                 }
             }
         }.resume()
     }
-    
+
     /// Compare two version strings (e.g., "1.0.1" vs "1.0.0")
     /// Uses numeric comparison which properly handles multi-part versions
     /// Returns true if remote version is newer than current version
@@ -313,7 +289,7 @@ final class UpdateChecker {
         SuperDimmer \(version.version) is now available\(channel.isEmpty ? "" : " in the beta channel").
         You're currently using version \(currentVersion).
         
-        Would you like to download the update?
+        Download opens your browser. Open the downloaded disk image to install the update.
         """
         alert.alertStyle = .informational
         
@@ -327,33 +303,29 @@ final class UpdateChecker {
         alert.addButton(withTitle: "Later")
         
         let response = alert.runModal()
-        
         if response == .alertFirstButtonReturn {
-            // User clicked "Download"
-            // Opens DMG in default browser, user installs manually
-            print("   User chose to download update")
-            if let url = URL(string: version.downloadURL) {
-                NSWorkspace.shared.open(url)
-            } else {
-                print("   ❌ Invalid download URL: \(version.downloadURL)")
-            }
-            
+            openUpdateLink(version.downloadURL)
         } else if response == .alertSecondButtonReturn {
-            // User clicked "Release Notes"
-            // Opens release notes page in browser
-            print("   User chose to view release notes")
-            if let url = URL(string: version.releaseNotesURL) {
-                NSWorkspace.shared.open(url)
-            } else {
-                print("   ❌ Invalid release notes URL: \(version.releaseNotesURL)")
-            }
-            
-        } else {
-            // User clicked "Later" or closed dialog
-            print("   User dismissed update alert")
+            openUpdateLink(version.releaseNotesURL)
         }
     }
-    
+
+    private func openUpdateLink(_ link: String) {
+        let message: String
+        if let url = URL(string: link), url.scheme == "https", url.host == "superdimmer.com" {
+            guard !NSWorkspace.shared.open(url) else { return }
+            message = "Open this address in your browser or check for updates again.\n\n\(url.absoluteString)"
+        } else {
+            message = "The update link is invalid. Check for updates again."
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Couldn’t Open Update Link"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
     /// Show alert when app is up to date
     /// This is only shown for manual checks (from menu)
     /// Automatic checks are silent when up to date
@@ -368,12 +340,15 @@ final class UpdateChecker {
     
     /// Show alert when update check fails
     /// Only shown for manual checks (automatic checks fail silently)
-    private func showErrorAlert(error: Error) {
+    private func showCheckFailure(_ message: String) {
         let alert = NSAlert()
         alert.messageText = "Update Check Failed"
-        alert.informativeText = "Could not check for updates. Please try again later.\n\nError: \(error.localizedDescription)"
+        alert.informativeText = message
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        alert.addButton(withTitle: "Try Again")
+        alert.addButton(withTitle: "Close")
+        if alert.runModal() == .alertFirstButtonReturn {
+            checkForUpdatesManually()
+        }
     }
 }
