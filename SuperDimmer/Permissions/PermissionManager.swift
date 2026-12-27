@@ -70,6 +70,7 @@ final class PermissionManager: NSObject, ObservableObject {
      Checked via CGPreflightScreenCaptureAccess() on macOS 10.15+
      */
     @Published private(set) var screenRecordingGranted: Bool = false
+    @Published private(set) var needsScreenRecordingHelp = false
     
     /**
      Whether Location permission is granted.
@@ -129,7 +130,7 @@ final class PermissionManager: NSObject, ObservableObject {
      Updates the @Published properties which trigger UI updates.
      */
     func checkAllPermissions() {
-        screenRecordingGranted = checkScreenRecordingPermission()
+        refreshScreenRecordingPermission()
         accessibilityGranted = checkAccessibilityPermission()
         locationGranted = checkLocationPermission()
         automationGranted = checkAutomationPermission()
@@ -191,82 +192,38 @@ final class PermissionManager: NSObject, ObservableObject {
     // MARK: - Screen Recording Permission
     // ================================================================
     
-    /**
-     Checks if Screen Recording permission is granted.
-     
-     IMPLEMENTATION:
-     On macOS 10.15+, CGPreflightScreenCaptureAccess() tells us if we
-     have permission. On older macOS, we try a capture and see if it works.
-     
-     WHY THIS APPROACH:
-     There's no direct API to check Screen Recording permission status.
-     CGPreflightScreenCaptureAccess() is the closest thing - it returns
-     true if permission is granted or if no permission is needed.
-     */
-    func checkScreenRecordingPermission() -> Bool {
-        // CGPreflightScreenCaptureAccess available macOS 10.15+
-        if #available(macOS 10.15, *) {
-            return CGPreflightScreenCaptureAccess()
-        } else {
-            // Older macOS - try a capture to see if it works
-            return testScreenCapture()
+    /// Call on the main thread. Publish only actual transitions so opening
+    /// the menu or returning from Settings cannot restart working overlays.
+    @discardableResult
+    func refreshScreenRecordingPermission() -> Bool {
+        let granted = ScreenCaptureService.shared.checkPermission()
+        if screenRecordingGranted != granted {
+            screenRecordingGranted = granted
         }
+        if granted && needsScreenRecordingHelp {
+            needsScreenRecordingHelp = false
+        }
+        return granted
     }
-    
-    /**
-     Requests Screen Recording permission.
-     
-     BEHAVIOR:
-     On macOS 10.15+, CGRequestScreenCaptureAccess() shows the system
-     dialog asking user to grant permission. However, the user must
-     manually enable it in System Settings - the dialog just shows
-     a "Open System Settings" button.
-     
-     WHY IT'S COMPLEX:
-     Apple made Screen Recording permission require manual enabling
-     as a security measure. The app can request, but can't programmatically
-     get the permission - user must go to Settings.
-     */
+
+    func recheckScreenRecordingPermission() {
+        needsScreenRecordingHelp = !refreshScreenRecordingPermission()
+    }
+
+    /// Only an explicit user action may request access or open System Settings.
     func requestScreenRecordingPermission() {
-        if #available(macOS 10.15, *) {
-            // This shows the system dialog which directs to Settings
-            CGRequestScreenCaptureAccess()
-        }
-        
-        // Open System Settings directly for convenience
+        guard !refreshScreenRecordingPermission() else { return }
+        ScreenCaptureService.shared.requestPermission()
+        guard !refreshScreenRecordingPermission() else { return }
+        needsScreenRecordingHelp = true
         openScreenRecordingSettings()
-        
-        // Note: Permission status won't update until user grants it
-        // and we check again (e.g., when they return to the app)
     }
-    
-    /**
-     Opens System Settings to the Screen Recording privacy pane.
-     */
+
     func openScreenRecordingSettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
         NSWorkspace.shared.open(url)
-        print("🔗 Opened Screen Recording settings")
     }
-    
-    /**
-     Tests if screen capture actually works.
-     
-     Used as a fallback to determine permission status on older macOS.
-     Also useful for verifying permission after grant.
-     */
-    private func testScreenCapture() -> Bool {
-        // Try to capture a small region of the main display
-        let captureRegion = CGRect(x: 0, y: 0, width: 1, height: 1)
-        let image = CGWindowListCreateImage(
-            captureRegion,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            []
-        )
-        return image != nil
-    }
-    
+
     // ================================================================
     // MARK: - Location Permission
     // ================================================================
@@ -479,6 +436,4 @@ extension Notification.Name {
     /// Posted when location permission changes
     static let locationPermissionChanged = Notification.Name("superdimmer.locationPermissionChanged")
     
-    /// Posted when screen recording permission changes
-    static let screenRecordingPermissionChanged = Notification.Name("superdimmer.screenRecordingPermissionChanged")
 }

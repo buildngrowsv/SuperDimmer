@@ -246,6 +246,7 @@ final class MenuBarController: NSObject {
     private func showPopover(relativeTo button: NSStatusBarButton) {
         guard let popover = popover else { return }
         
+        PermissionManager.shared.refreshScreenRecordingPermission()
         // Show popover below the button
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         
@@ -413,22 +414,6 @@ final class MenuBarController: NSObject {
         }
     }
     
-    /**
-     Called when permission status changes to update UI accordingly.
-     
-     Used by AppDelegate when screen recording permission changes.
-     Updates the popover content to show appropriate controls or messages.
-     */
-    func updateForPermissionChange() {
-        // Force popover content to refresh by recreating the hosting controller
-        // The SwiftUI view will read permission state and update accordingly
-        let menuBarView = MenuBarView()
-            .environmentObject(SettingsManager.shared)
-        let hostingController = NSHostingController(rootView: AnyView(menuBarView))
-        popover?.contentViewController = hostingController
-        
-        print("📍 Menu bar updated for permission change")
-    }
 }
 
 // ====================================================================

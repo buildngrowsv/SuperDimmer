@@ -108,6 +108,7 @@ final class ScreenCaptureService {
     /**
      Cached permission status (checked periodically).
      */
+    private let permissionLock = NSLock()
     private var _hasPermission: Bool = false
     private var lastPermissionCheck: Date = .distantPast
     
@@ -147,8 +148,6 @@ final class ScreenCaptureService {
     // ================================================================
     
     private init() {
-        // Check permission on init
-        _ = hasPermission
         print("✓ ScreenCaptureService initialized")
     }
     
@@ -156,96 +155,36 @@ final class ScreenCaptureService {
     // MARK: - Permission
     // ================================================================
     
-    /**
-     Whether screen recording permission is currently granted.
-     
-     This is cached and refreshed periodically (every 5 seconds) to avoid
-     excessive system calls. Force refresh with checkPermission().
-     */
+    /// Capture workers read the same preflight result as the UI. Never trigger
+    /// a capture or a permission prompt merely to determine access.
     var hasPermission: Bool {
-        let now = Date()
-        if now.timeIntervalSince(lastPermissionCheck) > 5.0 {
-            _hasPermission = checkPermissionNow()
-            lastPermissionCheck = now
+        permissionLock.lock()
+        defer { permissionLock.unlock() }
+        if Date().timeIntervalSince(lastPermissionCheck) > 5 {
+            updatePermissionCache()
         }
         return _hasPermission
     }
-    
-    /**
-     Forces a permission check and updates the cached value.
-     
-     - Returns: Whether permission is currently granted
-     */
+
     @discardableResult
     func checkPermission() -> Bool {
-        _hasPermission = checkPermissionNow()
-        lastPermissionCheck = Date()
+        permissionLock.lock()
+        defer { permissionLock.unlock() }
+        updatePermissionCache()
         return _hasPermission
     }
-    
-    /**
-     Actually checks the permission (private).
-     
-     IMPORTANT FIX (Jan 8, 2026):
-     CGPreflightScreenCaptureAccess() is unreliable - it can return false
-     even after the user grants permission in System Settings. This is a
-     known macOS bug/quirk.
-     
-     The most reliable method is to try an actual screen capture:
-     - If it returns a valid image, we have permission
-     - If it fails/returns nil, we don't have permission
-     
-     We try capturing a 1x1 pixel region for minimal overhead.
-     */
-    private func checkPermissionNow() -> Bool {
-        // First check the preflight (fast path)
-        if CGPreflightScreenCaptureAccess() {
-            return true
-        }
-        
-        // Preflight returned false, but try an actual capture to be sure
-        // This handles the case where permission was just granted in System Settings
-        // but macOS hasn't updated its internal state yet
-        let testRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        let testImage = CGWindowListCreateImage(
-            testRect,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            .bestResolution
-        )
-        
-        let hasPermission = testImage != nil
-        if hasPermission {
-            print("✓ Screen Recording permission verified via capture test")
-        }
-        return hasPermission
+
+    private func updatePermissionCache() {
+        _hasPermission = CGPreflightScreenCaptureAccess()
+        lastPermissionCheck = Date()
     }
-    
-    /**
-     Requests screen recording permission.
-     
-     This will show the system permission dialog if not already decided.
-     If already denied, opens System Settings for manual grant.
-     
-     - Returns: Whether permission was granted (immediate check)
-     */
+
     @discardableResult
     func requestPermission() -> Bool {
-        // CGRequestScreenCaptureAccess() triggers the permission prompt
-        // Note: This is a one-shot - if user denies, they must manually enable
-        let granted = CGRequestScreenCaptureAccess()
-        _hasPermission = granted
-        lastPermissionCheck = Date()
-        
-        if !granted {
-            print("⚠️ Screen Recording permission not granted")
-            print("   User must enable in System Settings → Privacy → Screen Recording")
-        }
-        
-        return granted
+        CGRequestScreenCaptureAccess()
+        return checkPermission()
     }
-    
-    // ================================================================
+
     // MARK: - Full Screen Capture
     // ================================================================
     

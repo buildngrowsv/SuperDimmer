@@ -125,6 +125,7 @@ final class DimmingCoordinator: ObservableObject {
      Whether the coordinator is currently running.
      */
     private(set) var isRunning: Bool = false
+    private var usesIntelligentDimming = false
     
     /**
      Current detection status - used by UI to show real-time feedback.
@@ -369,8 +370,9 @@ final class DimmingCoordinator: ObservableObject {
         // If intelligent mode is enabled AND we have permission, don't create full-screen overlays
         // Instead, let the analysis loop create per-window or per-region overlays
         let intelligentEnabled = SettingsManager.shared.intelligentDimmingEnabled
-        let hasPermission = ScreenCaptureService.shared.checkPermission()
+        let hasPermission = PermissionManager.shared.screenRecordingGranted
         let useIntelligentMode = intelligentEnabled && hasPermission
+        usesIntelligentDimming = useIntelligentMode
         
         debugLog("▶️ Starting: intelligentEnabled=\(intelligentEnabled), hasPermission=\(hasPermission), useIntelligentMode=\(useIntelligentMode)")
         
@@ -401,16 +403,9 @@ final class DimmingCoordinator: ObservableObject {
             let dimLevel = CGFloat(SettingsManager.shared.globalDimLevel)
             print("📺 Dim level: \(dimLevel)")
             
-            // FIX: Check if overlays already exist (from previous toggle)
-            // If they do, just show them. If not, create them.
-            if overlayManager.overlayCount > 0 {
-                print("📺 Showing existing overlays")
-                overlayManager.showAllOverlays()
-                overlayManager.updateAllOverlayLevels(dimLevel)
-            } else {
-                print("📺 Creating new full-screen overlays")
-                overlayManager.enableFullScreenDimming(dimLevel: dimLevel)
-            }
+            // Only show display overlays. Window and region overlays from
+            // the previous mode must remain hidden after access is revoked.
+            overlayManager.enableFullScreenDimming(dimLevel: dimLevel)
         }
         
         // Schedule the analysis timer (only if not already scheduled)
@@ -526,6 +521,9 @@ final class DimmingCoordinator: ObservableObject {
         
         print("⏹️ Stopping DimmingCoordinator...")
         isRunning = false
+        usesIntelligentDimming = false
+        detectionStatus = DetectionStatus()
+        cachedScreenBrightness = nil
         
         // Stop all timers
         analysisTimer?.invalidate()
@@ -614,6 +612,16 @@ final class DimmingCoordinator: ObservableObject {
     // MARK: - Analysis Loop
     // ================================================================
     
+    /// Restart only on an effective mode change. A grant must never unpause
+    /// dimming, and revocation must immediately retire intelligent overlays.
+    func applyScreenRecordingChange(granted: Bool) {
+        guard isRunning, SettingsManager.shared.isDimmingEnabled else { return }
+        let wantsIntelligent = SettingsManager.shared.intelligentDimmingEnabled
+        guard usesIntelligentDimming != (wantsIntelligent && granted) else { return }
+        stop()
+        start()
+    }
+
     /**
      Performs one cycle of brightness analysis.
      
@@ -638,8 +646,14 @@ final class DimmingCoordinator: ObservableObject {
         
         // Check if we should use intelligent mode
         let intelligentEnabled = SettingsManager.shared.intelligentDimmingEnabled
-        let hasPermission = ScreenCaptureService.shared.checkPermission()  // Force fresh check
+        let permissions = PermissionManager.shared
+        let hasPermission = (intelligentEnabled || SettingsManager.shared.superDimmingAutoEnabled)
+            && permissions.refreshScreenRecordingPermission()
         let useIntelligentMode = intelligentEnabled && hasPermission
+        if useIntelligentMode != usesIntelligentDimming {
+            applyScreenRecordingChange(granted: hasPermission)
+            return
+        }
         
         // Debug output - writing to file for reliable capture
         debugLog("🔄 Analysis cycle: intelligent=\(intelligentEnabled), permission=\(hasPermission), mode=\(useIntelligentMode ? "INTELLIGENT" : "SIMPLE")")
@@ -651,7 +665,7 @@ final class DimmingCoordinator: ObservableObject {
             // Phase 1: Simple mode (full-screen dimming)
             // If Auto mode is enabled, dim level adjusts based on screen brightness
             // Otherwise uses static globalDimLevel from settings
-            let currentDimLevel = getEffectiveDimLevel()
+            let currentDimLevel = hasPermission ? getEffectiveDimLevel() : CGFloat(SettingsManager.shared.globalDimLevel)
             DispatchQueue.main.async { [weak self] in
                 self?.overlayManager.updateAllOverlayLevels(currentDimLevel)
             }
@@ -704,7 +718,7 @@ final class DimmingCoordinator: ObservableObject {
         
         analysisQueue.async { [weak self] in
             guard let self = self else { return }
-            guard self.isRunning else { return }
+            guard self.usesIntelligentDimming else { return }
             
             // Track when analysis actually runs
             self.lastAnalysisTime = CFAbsoluteTimeGetCurrent()
@@ -812,7 +826,7 @@ final class DimmingCoordinator: ObservableObject {
         
         // 4. Apply decisions on main thread
         DispatchQueue.main.async { [weak self] in
-            guard self?.isRunning == true else { return }
+            guard self?.usesIntelligentDimming == true else { return }
             self?.overlayManager.applyDimmingDecisions(decisions)
         }
     }
@@ -1037,12 +1051,12 @@ final class DimmingCoordinator: ObservableObject {
         // hideAllOverlays() sets isActive=false. Without this check, we'd call
         // applyDecayDimming() which would log "SKIPPED" hundreds of times (every analysis
         // cycle) producing log spam. Early bail here avoids the no-op call and log noise.
-        if isRunning, overlayManager.isActive {
+        if usesIntelligentDimming, overlayManager.isActive {
             applyDecayDimmingToWindows(windows)
         }
         
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isRunning else {
+            guard let self = self, self.usesIntelligentDimming else {
                 debugLog("⚠️ Not running, skipping overlay application")
                 return
             }
@@ -1428,6 +1442,7 @@ final class DimmingCoordinator: ObservableObject {
                 
                 // Small delay to allow cleanup to complete
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    guard SettingsManager.shared.isDimmingEnabled else { return }
                     self?.start()
                 }
             }

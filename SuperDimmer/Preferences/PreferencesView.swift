@@ -145,6 +145,7 @@ struct PreferencesView: View {
         // Make window resizable with min/max constraints
         // HEIGHT: No max constraint (.infinity) so user can expand as tall as needed
         // for long settings panels like SuperSpaces
+        .onAppear { PermissionManager.shared.refreshScreenRecordingPermission() }
         .frame(minWidth: 550, idealWidth: 700, maxWidth: 900,
                minHeight: 400, idealHeight: 500, maxHeight: .infinity)
     }
@@ -264,27 +265,8 @@ struct GeneralPreferencesTab: View {
             // Permissions Section
             // ========================================================
             Section("Permissions") {
-                HStack {
-                    Image(systemName: permissionManager.screenRecordingGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundColor(permissionManager.screenRecordingGranted ? .green : .orange)
-                    
-                    VStack(alignment: .leading) {
-                        Text("Screen Recording")
-                            .font(.body)
-                        Text(permissionManager.screenRecordingGranted ? "Permission granted" : "Required for brightness detection")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Spacer()
-                    
-                    if !permissionManager.screenRecordingGranted {
-                        Button("Grant") {
-                            permissionManager.requestScreenRecordingPermission()
-                        }
-                    }
-                }
-                
+                ScreenRecordingAccessView()
+
                 HStack {
                     Image(systemName: permissionManager.accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundColor(permissionManager.accessibilityGranted ? .green : .orange)
@@ -425,7 +407,7 @@ struct SuperDimmerPreferencesTab: View {
                     VStack(alignment: .leading) {
                         Text("Enable SuperDimmer")
                             .font(.headline)
-                        Text("Apply intelligent dimming to reduce eye strain")
+                        Text("Dim the whole display, individual windows or bright areas")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -455,25 +437,10 @@ struct SuperDimmerPreferencesTab: View {
                             }
                         }
                         
-                        // Permission warning for advanced modes
                         if settings.dimmingType.requiresScreenRecording && !permissionManager.screenRecordingGranted {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundColor(.orange)
-                                    .font(.caption)
-                                Text("Screen Recording permission required for this mode")
-                                    .font(.caption)
-                                    .foregroundColor(.orange)
-                                Spacer()
-                                Button("Grant") {
-                                    permissionManager.requestScreenRecordingPermission()
-                                }
-                                .font(.caption)
-                                .buttonStyle(.bordered)
-                            }
-                            .padding(.top, 4)
+                            ScreenRecordingAccessView()
                         }
-                        
+
                         // Mode description
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
@@ -1611,3 +1578,41 @@ struct PreferencesView_Previews: PreviewProvider {
     }
 }
 #endif
+
+/// A shared, live recovery path for the menu and both settings panels.
+struct ScreenRecordingAccessView: View {
+    @ObservedObject private var permissions = PermissionManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(
+                permissions.screenRecordingGranted ? "Screen Recording available" : "Screen Recording needed",
+                systemImage: permissions.screenRecordingGranted ? "checkmark.circle.fill" : "rectangle.dashed"
+            )
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(permissions.screenRecordingGranted ? Color.green : Color.primary)
+
+            if !permissions.screenRecordingGranted {
+                Text("Window, zone and automatic dimming use screen brightness. Manual dimming works without access.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if permissions.needsScreenRecordingHelp {
+                    Text("Enable SuperDimmer in Privacy & Security → Screen & System Audio Recording. If access is already on, quit and reopen SuperDimmer.")
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Button("Open Settings") { permissions.requestScreenRecordingPermission() }
+                        .buttonStyle(.borderedProminent)
+                    Button("Check again") { permissions.recheckScreenRecordingPermission() }
+                        .buttonStyle(.bordered)
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}

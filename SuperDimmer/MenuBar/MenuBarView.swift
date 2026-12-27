@@ -66,12 +66,8 @@ struct MenuBarView: View {
      */
     @ObservedObject private var temporaryDisableManager = TemporaryDisableManager.shared
     
-    /**
-     Whether to show the permission needed banner.
-     Updated based on actual permission status.
-     */
-    @State private var showPermissionBanner = false
-    
+    @ObservedObject private var permissions = PermissionManager.shared
+
     /**
      Whether the disable duration options are expanded/visible.
      
@@ -105,10 +101,9 @@ struct MenuBarView: View {
             // ========================================================
             // Permission Banner (if needed)
             // ========================================================
-            if showPermissionBanner {
-                permissionBanner
-                Divider()
-                    .padding(.horizontal)
+            if settings.isFirstLaunch {
+                welcome
+                Divider().padding(.horizontal)
             }
             
             // ========================================================
@@ -143,11 +138,7 @@ struct MenuBarView: View {
         .frame(width: 300)
         .padding(.vertical, 12)
         .onAppear {
-            checkPermissions()
-            // Refresh permission status every time popover appears
-            PermissionManager.shared.checkAllPermissions()
-            // Also refresh the screen capture service's cache
-            ScreenCaptureService.shared.checkPermission()
+            permissions.refreshScreenRecordingPermission()
         }
     }
     
@@ -260,36 +251,21 @@ struct MenuBarView: View {
     // MARK: - Permission Banner
     // ================================================================
     
-    /**
-     Banner shown when screen recording permission is not granted.
-     */
-    private var permissionBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Permission Required")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                
-                Text("Screen Recording access needed for brightness detection")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-            
-            Spacer()
-            
-            Button("Grant") {
-                openScreenRecordingSettings()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Welcome to SuperDimmer", systemImage: "moon.stars.fill")
+                .font(.headline)
+            Text("Turn on Super Dimming and adjust the slider for the whole screen. Intelligent dimming needs Screen Recording to find bright areas.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Got it") { settings.isFirstLaunch = false }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
         }
-        .padding(12)
-        .background(Color.orange.opacity(0.1))
+        .padding(14)
     }
-    
+
     // ================================================================
     // MARK: - Brightness Section (Simplified for 2.2.1.13)
     // ================================================================
@@ -330,7 +306,7 @@ struct MenuBarView: View {
                 
                 Spacer()
                 
-                Toggle("", isOn: $settings.isDimmingEnabled)
+                Toggle("Super Dimming", isOn: $settings.isDimmingEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
             }
@@ -347,6 +323,7 @@ struct MenuBarView: View {
                             .foregroundColor(.secondary)
                         
                         Slider(value: $settings.globalDimLevel, in: 0...0.8)
+                            .accessibilityLabel("Dim level")
                             .tint(.orange)
                         
                         Text("\(Int(settings.globalDimLevel * 100))%")
@@ -373,7 +350,7 @@ struct MenuBarView: View {
                         
                         Spacer()
                         
-                        Toggle("", isOn: $settings.superDimmingAutoEnabled)
+                        Toggle("Auto", isOn: $settings.superDimmingAutoEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
@@ -408,7 +385,7 @@ struct MenuBarView: View {
 
                         Spacer()
 
-                        Toggle("", isOn: Binding(
+                        Toggle("Intelligent dimming", isOn: Binding(
                             get: { settings.intelligentDimmingEnabled },
                             set: { newValue in
                                 DispatchQueue.main.async {
@@ -420,7 +397,10 @@ struct MenuBarView: View {
                                         return
                                     }
                                     if newValue {
-                                        requestScreenRecordingAndEnable()
+                                        settings.intelligentDimmingEnabled = true
+                                        if settings.intelligentDimmingEnabled {
+                                            permissions.requestScreenRecordingPermission()
+                                        }
                                     } else {
                                         settings.intelligentDimmingEnabled = false
                                     }
@@ -434,7 +414,10 @@ struct MenuBarView: View {
                     }
                     
                     // Status indicator when intelligent mode is on
-                    if settings.intelligentDimmingEnabled {
+                    if !permissions.screenRecordingGranted &&
+                        (settings.intelligentDimmingEnabled || settings.superDimmingAutoEnabled) {
+                        ScreenRecordingAccessView()
+                    } else if settings.intelligentDimmingEnabled {
                         HStack(spacing: 6) {
                             Circle()
                                 .fill(statusIndicatorColor)
@@ -446,23 +429,9 @@ struct MenuBarView: View {
                             
                             Spacer()
                             
-                            // Permission status
-                            if CGPreflightScreenCaptureAccess() {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundColor(.green)
-                                    .font(.caption2)
-                            } else {
-                                Button(action: openScreenRecordingSettings) {
-                                    HStack(spacing: 2) {
-                                        Image(systemName: "exclamationmark.triangle.fill")
-                                            .foregroundColor(.orange)
-                                        Text("Grant")
-                                            .foregroundColor(.orange)
-                                    }
-                                    .font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                            }
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .accessibilityLabel("Screen Recording available")
                         }
                         .padding(.top, 2)
                     }
@@ -757,7 +726,7 @@ struct MenuBarView: View {
                     
                     VStack(alignment: .leading, spacing: 2) {
                         // Status text
-                        Text("Dimming Paused")
+                        Text("Paused until \(temporaryDisableManager.resumeTime)")
                             .font(.subheadline)
                             .fontWeight(.medium)
                         
@@ -771,6 +740,13 @@ struct MenuBarView: View {
                     
                     Spacer()
                     
+                    Button("+5 min") {
+                        temporaryDisableManager.extendFiveMinutes()
+                    }
+                    .accessibilityLabel("Extend dimming pause by five minutes")
+                    .help("Add five minutes to this pause")
+                    .controlSize(.small)
+
                     // Enable Now button
                     Button(action: {
                         temporaryDisableManager.enableNow()
@@ -797,7 +773,7 @@ struct MenuBarView: View {
                             Image(systemName: "pause.circle")
                                 .foregroundColor(.orange)
                             
-                            Text("Pause dimming for:")
+                            Text("Pause dimming for")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             
@@ -1217,60 +1193,6 @@ struct MenuBarView: View {
     // ================================================================
     // MARK: - Actions
     // ================================================================
-    
-    /**
-     Checks permission status and updates banner visibility.
-     */
-    private func checkPermissions() {
-        // TODO: Implement actual permission check
-        // For now, assume granted
-        showPermissionBanner = false
-    }
-    
-    /**
-     Opens System Settings to the Screen Recording privacy pane.
-     */
-    private func openScreenRecordingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-    
-    /**
-     Requests Screen Recording permission and enables intelligent mode if granted.
-     
-     This is called when user toggles Intelligent Mode ON.
-     If permission not granted, it will:
-     1. Attempt a screen capture (forces macOS to add app to permission list)
-     2. Open System Settings for manual grant
-     
-     NOTE: For unsigned dev builds, CGRequestScreenCaptureAccess alone doesn't
-     add the app to System Settings. We need to actually attempt a capture.
-     */
-    private func requestScreenRecordingAndEnable() {
-        // First check if already granted
-        if PermissionManager.shared.screenRecordingGranted {
-            settings.intelligentDimmingEnabled = true
-            return
-        }
-        
-        // Attempt an actual screen capture - this forces macOS to:
-        // 1. Add the app to the Screen Recording list in System Settings
-        // 2. Show a prompt (if not already denied)
-        // Without this, unsigned apps won't appear in the list
-        let _ = CGWindowListCreateImage(
-            CGRect(x: 0, y: 0, width: 1, height: 1),
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            []
-        )
-        
-        // Enable the setting - it will fall back to simple mode until permission granted
-        settings.intelligentDimmingEnabled = true
-        
-        // Open System Settings so user can grant permission
-        openScreenRecordingSettings()
-    }
     
     /**
      Opens the Preferences window.

@@ -80,7 +80,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
      - Brightness analysis
      - Overlay management
      
-     Initialized after permission is granted.
+     Initialized when dimming is enabled.
      */
     var dimmingCoordinator: DimmingCoordinator?
     
@@ -131,6 +131,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
      Combine subscriptions for settings observation.
      */
     private var cancellables = Set<AnyCancellable>()
+    private var permissionRetry: DispatchWorkItem?
     
     // ================================================================
     // MARK: - App Lifecycle
@@ -283,17 +284,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         print("✓ MenuBarController initialized - menu bar icon should be visible")
         
         // ============================================================
-        // Step 4: Initialize Dimming Coordinator (if permitted)
-        // ============================================================
-        // Only start the dimming system if we have screen recording permission
-        // If not permitted, the user will see a prompt when they try to enable dimming
-        if permissionManager?.screenRecordingGranted == true {
-            initializeDimmingCoordinator()
-        } else {
-            print("⚠️ Screen Recording permission not granted yet")
-            print("   Dimming will be available after permission is granted")
-        }
-        
+        // Step 4: Observe live access before starting any saved dimming mode.
+        // Full-screen dimming is available without Screen Recording.
+        permissionManager?.$screenRecordingGranted
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] granted in
+                self?.screenRecordingPermissionChanged(granted: granted)
+            }
+            .store(in: &cancellables)
+
         // ============================================================
         // Step 5: Setup settings observers
         // ============================================================
@@ -301,15 +302,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupSettingsObservers()
         
         // ============================================================
-        // Step 6: Check for first launch
-        // ============================================================
-        // Show onboarding or permission guide on first launch
-        if SettingsManager.shared.isFirstLaunch {
-            print("👋 First launch detected - will show onboarding")
-            // TODO: Show onboarding window/permission guide
-            SettingsManager.shared.isFirstLaunch = false
-        }
-        
         print("🌟 SuperDimmer launch complete!")
         print("ℹ️  Toggle dimming ON in the menu bar to see the effect")
         
@@ -337,6 +329,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
      - User settings should always be saved
      */
     func applicationWillTerminate(_ notification: Notification) {
+        permissionRetry?.cancel()
         print("👋 SuperDimmer terminating - cleaning up...")
         
         // ============================================================
@@ -396,8 +389,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
      - Update UI to reflect current state
      */
     func applicationDidBecomeActive(_ notification: Notification) {
-        // Currently no special handling needed
-        // The dimming coordinator runs continuously regardless of app focus
+        guard let permissions = permissionManager else { return }
+        permissionRetry?.cancel()
+        guard !permissions.refreshScreenRecordingPermission() else { return }
+
+        // System Settings can finish applying a grant just after activation.
+        let retry = DispatchWorkItem { [weak permissions] in
+            permissions?.refreshScreenRecordingPermission()
+        }
+        permissionRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
     }
     
     /**
@@ -440,31 +441,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         print("✓ DimmingCoordinator initialized (call start() to begin)")
     }
     
-    /**
-     Called when screen recording permission status changes.
-     
-     This is triggered by PermissionManager when the user grants or revokes
-     screen recording permission in System Settings.
-     
-     - Parameter granted: Whether permission is now granted
-     */
+    /// Keep the chosen mode and the user's pause/off state across access changes.
     func screenRecordingPermissionChanged(granted: Bool) {
-        print("🔐 Screen Recording permission changed: \(granted ? "granted" : "revoked")")
-        
-        if granted {
-            // Permission granted - we can now start dimming
-            initializeDimmingCoordinator()
-            // Update menu bar to show available controls
-            menuBarController?.updateForPermissionChange()
-        } else {
-            // Permission revoked - stop dimming
-            dimmingCoordinator?.stop()
-            dimmingCoordinator = nil
-            // Update menu bar to show permission needed message
-            menuBarController?.updateForPermissionChange()
-        }
+        dimmingCoordinator?.applyScreenRecordingChange(granted: granted)
+        menuBarController?.updateIconForCurrentState()
     }
-    
+
     // ================================================================
     // MARK: - Settings Observers
     // ================================================================
@@ -519,6 +501,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("✓ Dimming was already enabled - starting now")
             // Small delay to ensure everything is initialized
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard SettingsManager.shared.isDimmingEnabled else { return }
                 self?.handleDimmingToggled(true)
             }
         }

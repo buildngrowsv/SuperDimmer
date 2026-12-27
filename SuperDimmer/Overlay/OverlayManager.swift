@@ -339,6 +339,7 @@ final class OverlayManager {
         if let existing = displayOverlays[displayID] {
             // Update existing overlay's dim level
             print("📺 Updating existing overlay dim level to \(dimLevel)")
+            existing.orderFrontRegardless()
             existing.setDimLevel(dimLevel, animated: true)
             return
         }

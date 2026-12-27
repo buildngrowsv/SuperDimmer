@@ -126,10 +126,6 @@ final class ModernScreenCaptureService {
     // ================================================================
     
     private init() {
-        // Check permission on init
-        Task {
-            await checkPermission()
-        }
         print("✓ ModernScreenCaptureService initialized (ScreenCaptureKit)")
     }
     

@@ -271,11 +271,11 @@ final class TemporaryDisableManager: ObservableObject {
     func disableFor(_ duration: DisableDuration) {
         print("📍 Disabling dimming for \(duration.displayName)")
         
-        // Store current dimming state before disabling
-        // This way, if dimming was OFF when user clicked disable,
-        // we won't auto-enable it when timer expires
-        wasDimmingEnabledBeforeDisable = settings.isDimmingEnabled
-        
+        // Replacing an active pause must preserve the state before the first pause.
+        if !isTemporarilyDisabled {
+            wasDimmingEnabledBeforeDisable = settings.isDimmingEnabled
+        }
+
         // Set disable state
         selectedDuration = duration
         remainingSeconds = duration.rawValue
@@ -290,12 +290,7 @@ final class TemporaryDisableManager: ObservableObject {
             isInternallyTogglingDimming = false
         }
         
-        // Also disable color temperature if it was on
-        // (This is what f.lux does - full disable includes color temp)
-        if settings.colorTemperatureEnabled {
-            settings.colorTemperatureEnabled = false
-        }
-        
+        // Pause only the dimming overlays. Warmth has its own schedule.
         // Persist state for app restart scenarios
         persistState()
         
@@ -310,17 +305,28 @@ final class TemporaryDisableManager: ObservableObject {
         )
     }
     
-    /**
-     Immediately ends the temporary disable and re-enables dimming.
-     
-     Called when user clicks "Enable Now" button.
-     
-     WHAT HAPPENS:
-     1. Stops countdown timer
-     2. Re-enables dimming (if it was enabled before disable)
-     3. Clears all disable state
-     4. Posts notification for UI updates
-     */
+    /// Add to the active deadline, including after a sleep or a relaunch.
+    func extendFiveMinutes() {
+        guard isTemporarilyDisabled, let deadline = disableEndTime else { return }
+        let now = Date()
+        guard deadline > now else {
+            endDisable(restoreDimming: true)
+            return
+        }
+        let extended = deadline.addingTimeInterval(300)
+        disableEndTime = extended
+        remainingSeconds = Int(ceil(extended.timeIntervalSince(now)))
+        persistState()
+        NotificationCenter.default.post(name: .temporaryDisableTimeUpdated,
+            object: nil, userInfo: ["remainingSeconds": remainingSeconds])
+    }
+
+    var resumeTime: String {
+        guard let deadline = disableEndTime else { return "" }
+        return deadline.formatted(date: .omitted, time: .shortened)
+    }
+
+    /// End an active pause and restore the dimming setting from before it began.
     func enableNow() {
         print("📍 User requested early enable - ending temporary disable")
         endDisable(restoreDimming: true)
@@ -442,6 +448,7 @@ final class TemporaryDisableManager: ObservableObject {
      3. User manually toggles dimming (restoreDimming: false - user took control)
      */
     private func endDisable(restoreDimming: Bool) {
+        guard isTemporarilyDisabled else { return }
         // Stop timer
         timerCancellable?.cancel()
         timerCancellable = nil
@@ -464,10 +471,8 @@ final class TemporaryDisableManager: ObservableObject {
             isInternallyTogglingDimming = false
         }
         
-        // Note: We don't auto-restore color temperature here
-        // because it has its own schedule and the user may not want it
-        // They can toggle it manually if needed
-        
+        wasDimmingEnabledBeforeDisable = false
+
         // Notify observers
         NotificationCenter.default.post(
             name: .temporaryDisableStateChanged,
@@ -517,11 +522,11 @@ final class TemporaryDisableManager: ObservableObject {
         // Check if disable has already expired
         if now >= endTime {
             print("📍 Persisted temporary disable has expired - clearing")
-            clearPersistedState()
-            
+            // Read the saved preference before clearing the expired timer.
             // Restore dimming if it was enabled before
             // Use flag to prevent our observer from detecting this as a "manual toggle"
             let wasDimmingEnabled = UserDefaults.standard.bool(forKey: "superdimmer.temporaryDisable.wasDimmingEnabled")
+            clearPersistedState()
             if wasDimmingEnabled && !settings.isDimmingEnabled {
                 isInternallyTogglingDimming = true
                 settings.isDimmingEnabled = true
@@ -531,7 +536,7 @@ final class TemporaryDisableManager: ObservableObject {
         }
         
         // Restore the active disable
-        let remaining = Int(endTime.timeIntervalSince(now))
+        let remaining = Int(ceil(endTime.timeIntervalSince(now)))
         print("📍 Restoring temporary disable with \(remaining) seconds remaining")
         
         wasDimmingEnabledBeforeDisable = UserDefaults.standard.bool(forKey: "superdimmer.temporaryDisable.wasDimmingEnabled")
