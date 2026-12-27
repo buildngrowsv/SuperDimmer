@@ -67,6 +67,7 @@ struct MenuBarView: View {
     @ObservedObject private var temporaryDisableManager = TemporaryDisableManager.shared
     
     @ObservedObject private var permissions = PermissionManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /**
      Whether the disable duration options are expanded/visible.
@@ -89,6 +90,25 @@ struct MenuBarView: View {
     // ================================================================
     
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            menuContents.fixedSize(horizontal: false, vertical: true)
+            ScrollView { menuContents }
+        }
+        .frame(width: 300)
+        .frame(maxHeight: 620)
+        .onAppear {
+            permissions.refreshScreenRecordingPermission()
+        }
+        .onExitCommand {
+            if showDisableOptions {
+                showDisableOptions = false
+            } else {
+                AppDelegate.shared?.menuBarController?.closePopover()
+            }
+        }
+    }
+
+    private var menuContents: some View {
         VStack(spacing: 0) {
             // ========================================================
             // Header Section
@@ -135,11 +155,7 @@ struct MenuBarView: View {
             // ========================================================
             footerSection
         }
-        .frame(width: 300)
         .padding(.vertical, 12)
-        .onAppear {
-            permissions.refreshScreenRecordingPermission()
-        }
     }
     
     // ================================================================
@@ -193,6 +209,7 @@ struct MenuBarView: View {
                     licenseBadge
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("View SuperDimmer Pro, \(licenseBadgeText)")
             }
         }
         .padding(.horizontal, 16)
@@ -255,7 +272,7 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Welcome to SuperDimmer", systemImage: "moon.stars.fill")
                 .font(.headline)
-            Text("Turn on Super Dimming and adjust the slider for the whole screen. Intelligent dimming needs Screen Recording to find bright areas.")
+            Text("Use the slider to dim your whole screen. Auto and Intelligent dimming use Screen Recording to find bright areas.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -263,7 +280,11 @@ struct MenuBarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
         }
-        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     // ================================================================
@@ -295,20 +316,22 @@ struct MenuBarView: View {
             // ========================================================
             // Main Toggle - Super Dimming
             // ========================================================
-            HStack {
-                Image(systemName: "sun.max.fill")
-                    .foregroundColor(.orange)
-                    .frame(width: 20)
-                
-                Text("Super Dimming")
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                
-                Spacer()
-                
-                Toggle("Super Dimming", isOn: $settings.isDimmingEnabled)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
+            if !temporaryDisableManager.isTemporarilyDisabled {
+                HStack {
+                    Image(systemName: "sun.max.fill")
+                        .foregroundColor(.orange)
+                        .frame(width: 20)
+
+                    Text("Super Dimming")
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+
+                    Spacer()
+
+                    Toggle("Super Dimming", isOn: $settings.isDimmingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
             }
             
             // ========================================================
@@ -324,6 +347,7 @@ struct MenuBarView: View {
                         
                         Slider(value: $settings.globalDimLevel, in: 0...0.8)
                             .accessibilityLabel("Dim level")
+                            .accessibilityValue("\(Int(settings.globalDimLevel * 100)) percent")
                             .tint(.orange)
                         
                         Text("\(Int(settings.globalDimLevel * 100))%")
@@ -342,7 +366,7 @@ struct MenuBarView: View {
                         Text("Auto")
                             .font(.caption)
                         
-                        if settings.superDimmingAutoEnabled {
+                        if settings.superDimmingAutoEnabled && permissions.screenRecordingGranted {
                             Text("(±\(Int(settings.autoAdjustRange * 100))%)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
@@ -354,6 +378,7 @@ struct MenuBarView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                            .help("Adjust full-screen dimming to match screen brightness")
                     }
                     
                     // Intelligent mode toggle - compact
@@ -396,13 +421,14 @@ struct MenuBarView: View {
                                     ) {
                                         return
                                     }
-                                    if newValue {
-                                        settings.intelligentDimmingEnabled = true
-                                        if settings.intelligentDimmingEnabled {
-                                            permissions.requestScreenRecordingPermission()
-                                        }
-                                    } else {
-                                        settings.intelligentDimmingEnabled = false
+                                    guard settings.isDimmingEnabled else { return }
+                                    if !newValue {
+                                        settings.dimmingType = .fullScreen
+                                        return
+                                    }
+                                    settings.dimmingType = settings.detectionMode == .perRegion ? .zoneLevel : .windowLevel
+                                    if settings.intelligentDimmingEnabled {
+                                        permissions.requestScreenRecordingPermission()
                                     }
                                 }
                             }
@@ -416,6 +442,10 @@ struct MenuBarView: View {
                     // Status indicator when intelligent mode is on
                     if !permissions.screenRecordingGranted &&
                         (settings.intelligentDimmingEnabled || settings.superDimmingAutoEnabled) {
+                        Text("Using your dim level across the whole screen.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         ScreenRecordingAccessView()
                     } else if settings.intelligentDimmingEnabled {
                         HStack(spacing: 6) {
@@ -693,168 +723,81 @@ struct MenuBarView: View {
     // MARK: - Temporary Disable Section
     // ================================================================
     
-    /**
-     UI for temporarily disabling dimming with countdown timer.
-     
-     DESIGN DECISIONS (based on user feedback):
-     - Uses clickable buttons, NOT a dial or typed value
-     - 4 preset options: 10 sec (screenshot), 5 min, 30 min, 1 hour
-     - When disabled: Shows remaining time with "Enable Now" button
-     - Visually prominent to be easy to find
-     
-     STATES:
-     1. Not disabled: Shows "Pause" button that expands to options
-     2. Disabled: Shows countdown timer and "Enable Now" button
-     
-     WHY THIS APPROACH:
-     - f.lux and similar apps use predefined intervals
-     - Click-based is faster than typing or dial
-     - Countdown creates clear expectation of when dimming returns
-     - "Enable Now" gives control back to user
-     */
     private var temporaryDisableSection: some View {
         VStack(spacing: 8) {
             if temporaryDisableManager.isTemporarilyDisabled {
-                // ========================================================
-                // Currently Disabled - Show countdown and enable button
-                // ========================================================
-                HStack(spacing: 12) {
-                    // Pause icon to indicate state
-                    Image(systemName: "pause.circle.fill")
-                        .foregroundColor(.orange)
-                        .font(.title2)
-                    
-                    VStack(alignment: .leading, spacing: 2) {
-                        // Status text
-                        Text("Paused until \(temporaryDisableManager.resumeTime)")
-                            .font(.subheadline)
-                            .fontWeight(.medium)
-                        
-                        // Countdown timer
-                        // Using monospaced digits so the layout doesn't jump as time changes
-                        Text("\(temporaryDisableManager.remainingTimeFormatted) remaining")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.title2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Dimming paused until \(temporaryDisableManager.resumeTime)")
+                                .font(.subheadline.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(temporaryDisableManager.remainingTimeFormatted) remaining")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
                     }
-                    
-                    Spacer()
-                    
-                    Button("+5 min") {
-                        temporaryDisableManager.extendFiveMinutes()
+                    HStack {
+                        Button("Turn Off") { temporaryDisableManager.cancelDisable() }
+                            .help("Cancel the timer and keep dimming off")
+                        Spacer()
+                        Button("+5 min") { temporaryDisableManager.extendFiveMinutes() }
+                            .accessibilityLabel("Extend dimming pause by five minutes")
+                            .help("Add five minutes to this pause")
+                        Button("Resume") { temporaryDisableManager.enableNow() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut("p", modifiers: .command)
+                            .help("Resume dimming now (⌘P)")
                     }
-                    .accessibilityLabel("Extend dimming pause by five minutes")
-                    .help("Add five minutes to this pause")
-                    .controlSize(.small)
-
-                    // Enable Now button
-                    Button(action: {
-                        temporaryDisableManager.enableNow()
-                    }) {
-                        Text("Resume")
-                            .font(.caption)
-                            .fontWeight(.medium)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
                     .controlSize(.small)
                 }
                 .padding(10)
-                .background(Color.orange.opacity(0.1))
-                .cornerRadius(8)
-            } else {
-                // ========================================================
-                // Not Disabled - Show pause button or options
-                // ========================================================
-                if showDisableOptions {
-                    // Expanded state: Show time duration buttons
-                    VStack(spacing: 8) {
-                        HStack {
-                            Image(systemName: "pause.circle")
-                                .foregroundColor(.orange)
-                            
-                            Text("Pause dimming for")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            
-                            Spacer()
-                            
-                            // Close button to collapse
-                            Button(action: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showDisableOptions = false
-                                }
-                            }) {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(.secondary)
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.plain)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            } else if showDisableOptions {
+                HStack {
+                    Text("Pause dimming for")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Button("Cancel") { showDisableOptions = false }
+                        .controlSize(.small)
+                }
+                HStack(spacing: 6) {
+                    ForEach(DisableDuration.allCases) { duration in
+                        Button(duration.displayName) {
+                            temporaryDisableManager.disableFor(duration)
+                            showDisableOptions = false
                         }
-                        
-                        // Duration buttons in a horizontal row
-                        // 4 buttons: 10 sec, 5 min, 30 min, 1 hour
-                        HStack(spacing: 6) {
-                            ForEach(DisableDuration.allCases) { duration in
-                                Button(action: {
-                                    // Start temporary disable
-                                    temporaryDisableManager.disableFor(duration)
-                                    // Collapse the options
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        showDisableOptions = false
-                                    }
-                                }) {
-                                    VStack(spacing: 2) {
-                                        Image(systemName: duration.icon)
-                                            .font(.caption)
-                                        Text(duration.displayName)
-                                            .font(.caption2)
-                                            .fontWeight(.medium)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                                    .background(Color.orange.opacity(0.15))
-                                    .cornerRadius(6)
-                                }
-                                .buttonStyle(.plain)
-                                .help(duration.description) // Tooltip on hover
-                            }
-                        }
+                        .controlSize(.small)
+                        .accessibilityLabel("Pause dimming for \(duration.displayName)")
+                        .help(duration.description)
                     }
-                    .padding(10)
-                    .background(Color.secondary.opacity(0.05))
-                    .cornerRadius(8)
-                } else {
-                    // Collapsed state: Show simple pause button with full clickable area
-                    HStack {
-                        Button(action: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showDisableOptions = true
-                            }
-                        }) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "pause.circle")
-                                    .foregroundColor(.orange)
-                                Text("Pause Dimming")
-                                    .font(.caption)
-                            }
-                            .padding(.vertical, 4)
-                            .padding(.horizontal, 6)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        
-                        Spacer()
-                        
-                        Text("For screenshots, etc.")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                }
+            } else {
+                HStack {
+                    Button {
+                        showDisableOptions = true
+                    } label: {
+                        Label("Pause Dimming", systemImage: "pause.circle")
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut("p", modifiers: .command)
+                    .help("Choose a pause duration (⌘P)")
+                    Spacer()
+                    if settings.colorTemperatureEnabled {
+                        Text("Warmth runs separately")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: showDisableOptions)
     }
-    
+
     // ================================================================
     // MARK: - Excluded Apps Section
     // ================================================================
@@ -930,7 +873,7 @@ struct MenuBarView: View {
                 
                 Spacer()
                 
-                Toggle("", isOn: $settings.colorTemperatureEnabled)
+                Toggle("Color Temperature", isOn: $settings.colorTemperatureEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
             }
@@ -951,6 +894,8 @@ struct MenuBarView: View {
                             set: { settings.colorTemperature = 8400 - $0 }
                         ), in: 1900...6500)
                             .tint(temperatureColor)
+                            .accessibilityLabel("Color temperature")
+                            .accessibilityValue("\(Int(settings.colorTemperature)) kelvin")
                         
                         Image(systemName: "flame.fill")
                             .foregroundColor(.orange)
@@ -983,6 +928,8 @@ struct MenuBarView: View {
                                     .cornerRadius(4)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("\(preset.rawValue), \(preset.kelvin) kelvin")
+                            .accessibilityAddTraits(isPresetSelected(preset) ? .isSelected : [])
                         }
                     }
                 }
@@ -1014,7 +961,7 @@ struct MenuBarView: View {
                 
                 Spacer()
                 
-                Toggle("", isOn: $settings.superSpacesEnabled)
+                Toggle("Super Spaces", isOn: $settings.superSpacesEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
             }
@@ -1040,6 +987,7 @@ struct MenuBarView: View {
                     .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: [.command, .shift])
                 .padding(.leading, 28) // Align with toggle text
             }
         }
@@ -1105,6 +1053,7 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(.primary)
+                .keyboardShortcut(",", modifiers: .command)
                 
                 Spacer()
                 

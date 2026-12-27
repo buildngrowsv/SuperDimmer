@@ -124,6 +124,14 @@ enum DimmingType: String, Codable, CaseIterable, Identifiable {
     /// Zone/Region-level dimming - overlays for specific bright areas
     /// Uses: isDimmingEnabled=true, intelligentDimmingEnabled=true, detectionMode=.perRegion
     case zoneLevel = "zoneLevel"
+
+    init(intelligent: Bool, detection: DetectionMode) {
+        if !intelligent {
+            self = .fullScreen
+        } else {
+            self = detection == .perRegion ? .zoneLevel : .windowLevel
+        }
+    }
     
     var id: String { rawValue }
     
@@ -692,31 +700,16 @@ final class SettingsManager: ObservableObject {
         }
     }
     
-    /**
-     The currently selected dimming type/mode.
-     
-     SETTINGS REDESIGN (Jan 23, 2026):
-     This is the primary way users select their dimming approach via the
-     3-button selector in SuperDimmer settings. This property automatically
-     synchronizes the underlying settings:
-     
-     - .fullScreen: isDimmingEnabled=true, intelligentDimmingEnabled=false
-     - .windowLevel: isDimmingEnabled=true, intelligentDimmingEnabled=true, detectionMode=.perWindow
-     - .zoneLevel: isDimmingEnabled=true, intelligentDimmingEnabled=true, detectionMode=.perRegion
-     
-     When changed, the underlying settings are updated to match, ensuring
-     backwards compatibility with the existing dimming system.
-     */
+    /// Mode selections apply on the next resume even when dimming is paused.
+    private var isSynchronizingDimmingType = false
     @Published var dimmingType: DimmingType {
         didSet {
+            if !isLoadingProfile {
+                synchronizeSettingsForDimmingType(dimmingType)
+            }
             defaults.set(dimmingType.rawValue, forKey: Keys.dimmingType.rawValue)
-            
-            // FIX (Feb 18, 2026): Skip heavy side effects during profile loading.
-            // Same reason as isDimmingEnabled — cascading notifications overwhelm main thread.
-            guard !isLoadingProfile else { return }
-            
-            synchronizeSettingsForDimmingType(dimmingType)
-            
+            guard !isLoadingProfile, dimmingType != oldValue else { return }
+
             NotificationCenter.default.post(
                 name: .dimmingTypeChanged,
                 object: nil,
@@ -725,33 +718,30 @@ final class SettingsManager: ObservableObject {
         }
     }
     
-    /**
-     Synchronizes the underlying dimming settings based on the selected dimming type.
-     
-     This ensures backwards compatibility - the DimmingCoordinator still uses
-     isDimmingEnabled, intelligentDimmingEnabled, and detectionMode internally.
-     
-     Called when dimmingType changes to update these values accordingly.
-     */
     private func synchronizeSettingsForDimmingType(_ type: DimmingType) {
-        switch type {
-        case .fullScreen:
-            // Full-screen mode: disable intelligent mode, enable basic dimming
-            if isDimmingEnabled {
-                intelligentDimmingEnabled = false
-            }
-        case .windowLevel:
-            // Window-level mode: enable intelligent mode with perWindow detection
-            if isDimmingEnabled {
-                intelligentDimmingEnabled = true
-                detectionMode = .perWindow
-            }
-        case .zoneLevel:
-            // Zone-level mode: enable intelligent mode with perRegion detection
-            if isDimmingEnabled {
-                intelligentDimmingEnabled = true
-                detectionMode = .perRegion
-            }
+        isSynchronizingDimmingType = true
+        defer { isSynchronizingDimmingType = false }
+
+        if intelligentDimmingEnabled != type.requiresScreenRecording {
+            intelligentDimmingEnabled = type.requiresScreenRecording
+        }
+        guard intelligentDimmingEnabled else {
+            // The feature gate can reject an adaptive mode selection.
+            if type != .fullScreen { dimmingType = .fullScreen }
+            return
+        }
+        let detection: DetectionMode = type == .zoneLevel ? .perRegion : .perWindow
+        if detectionMode != detection {
+            detectionMode = detection
+        }
+    }
+
+    /// The menu and appearance profiles also change the underlying settings.
+    private func updateDimmingTypeFromSettings() {
+        guard !isSynchronizingDimmingType else { return }
+        let type = DimmingType(intelligent: intelligentDimmingEnabled, detection: detectionMode)
+        if dimmingType != type {
+            dimmingType = type
         }
     }
     
@@ -867,9 +857,9 @@ final class SettingsManager: ObservableObject {
             if intelligentDimmingEnabled && !FeatureGateService.shared.isIntelligentDimmingAvailable {
                 intelligentDimmingEnabled = false
                 AppLogger.licensing.info("intelligentDimmingEnabled blocked — Pro license required")
-                return
             }
             defaults.set(intelligentDimmingEnabled, forKey: Keys.intelligentDimmingEnabled.rawValue)
+            if !isLoadingProfile { updateDimmingTypeFromSettings() }
         }
     }
     
@@ -887,6 +877,7 @@ final class SettingsManager: ObservableObject {
     @Published var detectionMode: DetectionMode {
         didSet {
             defaults.set(detectionMode.rawValue, forKey: Keys.detectionMode.rawValue)
+            if !isLoadingProfile { updateDimmingTypeFromSettings() }
         }
     }
     
@@ -2308,16 +2299,18 @@ final class SettingsManager: ObservableObject {
         self.differentiateActiveInactive = defaults.object(forKey: Keys.differentiateActiveInactive.rawValue) != nil ?
             defaults.bool(forKey: Keys.differentiateActiveInactive.rawValue) : true
         
-        self.intelligentDimmingEnabled = defaults.object(forKey: Keys.intelligentDimmingEnabled.rawValue) != nil ?
-            defaults.bool(forKey: Keys.intelligentDimmingEnabled.rawValue) : false  // Default OFF - users can enable
+        // The menu historically wrote the flags independently. Honor explicit
+        // values, including false, and use the mode key for missing values.
+        let savedType = defaults.string(forKey: Keys.dimmingType.rawValue).flatMap(DimmingType.init(rawValue:))
+        let savedIntelligent = defaults.object(forKey: Keys.intelligentDimmingEnabled.rawValue) != nil ?
+            defaults.bool(forKey: Keys.intelligentDimmingEnabled.rawValue) :
+            (savedType?.requiresScreenRecording == true && FeatureGateService.shared.isIntelligentDimmingAvailable)
         
-        // Load detection mode (perWindow or perRegion)
-        if let modeString = defaults.string(forKey: Keys.detectionMode.rawValue),
-           let mode = DetectionMode(rawValue: modeString) {
-            self.detectionMode = mode
-        } else {
-            self.detectionMode = .perWindow  // Default to simpler per-window mode
-        }
+        let savedDetection = defaults.string(forKey: Keys.detectionMode.rawValue).flatMap(DetectionMode.init(rawValue:))
+            ?? (savedType == .zoneLevel ? .perRegion : .perWindow)
+        self.intelligentDimmingEnabled = savedIntelligent
+        self.detectionMode = savedDetection
+        self.dimmingType = DimmingType(intelligent: savedIntelligent, detection: savedDetection)
         
         // FIX (Jan 8, 2026): Reduced default from 8 to 6 for larger, more cohesive regions
         // Smaller grids = fewer, larger cells = larger bright region detections
@@ -2334,35 +2327,6 @@ final class SettingsManager: ObservableObject {
         // Lightweight operation - just window list enumeration, no screenshots
         self.windowTrackingInterval = defaults.object(forKey: Keys.windowTrackingInterval.rawValue) != nil ?
             defaults.double(forKey: Keys.windowTrackingInterval.rawValue) : 0.5
-        
-        // ============================================================
-        // Load Dimming Type (Settings Redesign Jan 23, 2026)
-        // ============================================================
-        // This is the new primary way users select dimming approach.
-        // Default: fullScreen (simple, low CPU, works without permissions)
-        // For existing users with intelligentDimmingEnabled, we infer the type.
-        if let typeString = defaults.string(forKey: Keys.dimmingType.rawValue),
-           let type = DimmingType(rawValue: typeString) {
-            self.dimmingType = type
-        } else {
-            // Migrate from old settings if they exist
-            // If intelligent dimming was enabled, determine which type based on detection mode
-            let wasIntelligentEnabled = defaults.object(forKey: Keys.intelligentDimmingEnabled.rawValue) != nil ?
-                defaults.bool(forKey: Keys.intelligentDimmingEnabled.rawValue) : false
-            
-            if wasIntelligentEnabled {
-                // Check detection mode to determine windowLevel vs zoneLevel
-                let modeString = defaults.string(forKey: Keys.detectionMode.rawValue) ?? "perWindow"
-                if modeString == "perRegion" {
-                    self.dimmingType = .zoneLevel
-                } else {
-                    self.dimmingType = .windowLevel
-                }
-            } else {
-                // Default to fullScreen for new users
-                self.dimmingType = .fullScreen
-            }
-        }
         
         // ============================================================
         // Load Super Dimming Auto Mode Settings (2.2.1.2)
@@ -2881,6 +2845,7 @@ final class SettingsManager: ObservableObject {
         if detectionMode != profile.detectionMode {
             detectionMode = profile.detectionMode
         }
+        updateDimmingTypeFromSettings()
         if brightnessThreshold != profile.brightnessThreshold {
             brightnessThreshold = profile.brightnessThreshold
         }

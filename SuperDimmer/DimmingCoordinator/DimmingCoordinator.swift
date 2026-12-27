@@ -450,18 +450,7 @@ final class DimmingCoordinator: ObservableObject {
                 // INSTANT z-order update - no async dispatch needed, already on main thread
                 self.overlayManager.updateOverlayLevelsForFrontmostApp()
                 
-                // Debounced analysis (don't need to re-screenshot on every click)
-                self.pendingClickAnalysis?.cancel()
-                let workItem = DispatchWorkItem { [weak self] in
-                    guard let self = self, self.isRunning else { return }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    guard now - self.lastAnalysisTime >= self.minAnalysisInterval else { return }
-                    self.analysisQueue.async {
-                        self.performPerRegionAnalysis()
-                    }
-                }
-                self.pendingClickAnalysis = workItem
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
+                self.scheduleFocusAnalysis()
             }
             focusObserver.startObserving()
             print("🔍 Accessibility focus observer started (instant window focus detection)")
@@ -474,23 +463,9 @@ final class DimmingCoordinator: ObservableObject {
             mouseClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 guard let self = self, self.isRunning else { return }
                 
-                // DEBOUNCE: Cancel any pending analysis from previous click
-                self.pendingClickAnalysis?.cancel()
-                
                 // Z-order update (may be redundant with AX observer, but fast operation)
                 self.overlayManager.updateOverlayLevelsForFrontmostApp()
-                
-                // DEBOUNCE: Schedule analysis with delay
-                let workItem = DispatchWorkItem { [weak self] in
-                    guard let self = self, self.isRunning else { return }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    guard now - self.lastAnalysisTime >= self.minAnalysisInterval else { return }
-                    self.analysisQueue.async {
-                        self.performPerRegionAnalysis()
-                    }
-                }
-                self.pendingClickAnalysis = workItem
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
+                self.scheduleFocusAnalysis()
             }
             print("🖱️ Global mouse click monitor installed (fallback)")
         }
@@ -667,7 +642,8 @@ final class DimmingCoordinator: ObservableObject {
             // Otherwise uses static globalDimLevel from settings
             let currentDimLevel = hasPermission ? getEffectiveDimLevel() : CGFloat(SettingsManager.shared.globalDimLevel)
             DispatchQueue.main.async { [weak self] in
-                self?.overlayManager.updateAllOverlayLevels(currentDimLevel)
+                guard let self, self.isRunning, !self.usesIntelligentDimming else { return }
+                self.overlayManager.updateAllOverlayLevels(currentDimLevel)
             }
         }
         
@@ -694,6 +670,18 @@ final class DimmingCoordinator: ObservableObject {
     // ================================================================
     // MARK: - Intelligent Mode (Phase 2)
     // ================================================================
+
+    /// AX and click events can arrive together. Use the selected mode when
+    /// the last event settles, just as the periodic scan does.
+    private func scheduleFocusAnalysis() {
+        pendingClickAnalysis?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.usesIntelligentDimming else { return }
+            self.performIntelligentAnalysis(afterFocusChange: true)
+        }
+        pendingClickAnalysis = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
+    }
     
     /**
      Performs full intelligent brightness analysis.
@@ -707,12 +695,13 @@ final class DimmingCoordinator: ObservableObject {
      FIX (Jan 8, 2026): Added throttling and lastAnalysisTime tracking
      to prevent rapid analysis from mouse clicks causing overlay churn.
      */
-    private func performIntelligentAnalysis() {
+    private func performIntelligentAnalysis(afterFocusChange: Bool = false) {
         let analysisStart = CFAbsoluteTimeGetCurrent()
         
         // THROTTLE: Skip if we just ran analysis very recently
         // This prevents rapid calls from timer + mouse clicks overlapping
-        if analysisStart - lastAnalysisTime < minAnalysisInterval * 0.5 {
+        let interval = afterFocusChange ? minAnalysisInterval : minAnalysisInterval * 0.5
+        if analysisStart - lastAnalysisTime < interval {
             return
         }
         
@@ -826,7 +815,7 @@ final class DimmingCoordinator: ObservableObject {
         
         // 4. Apply decisions on main thread
         DispatchQueue.main.async { [weak self] in
-            guard self?.usesIntelligentDimming == true else { return }
+            guard self?.usesIntelligentDimming == true, SettingsManager.shared.detectionMode == .perWindow else { return }
             self?.overlayManager.applyDimmingDecisions(decisions)
         }
     }
@@ -1056,7 +1045,7 @@ final class DimmingCoordinator: ObservableObject {
         }
         
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.usesIntelligentDimming else {
+            guard let self = self, self.usesIntelligentDimming, SettingsManager.shared.detectionMode == .perRegion else {
                 debugLog("⚠️ Not running, skipping overlay application")
                 return
             }

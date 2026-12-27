@@ -131,7 +131,7 @@ final class PermissionManager: NSObject, ObservableObject {
      */
     func checkAllPermissions() {
         refreshScreenRecordingPermission()
-        accessibilityGranted = checkAccessibilityPermission()
+        refreshAccessibilityPermission()
         locationGranted = checkLocationPermission()
         automationGranted = checkAutomationPermission()
         
@@ -159,6 +159,15 @@ final class PermissionManager: NSObject, ObservableObject {
     func checkAccessibilityPermission() -> Bool {
         return AXIsProcessTrusted()
     }
+
+    @discardableResult
+    func refreshAccessibilityPermission() -> Bool {
+        let granted = checkAccessibilityPermission()
+        if accessibilityGranted != granted {
+            accessibilityGranted = granted
+        }
+        return granted
+    }
     
     /**
      Requests Accessibility permission.
@@ -171,6 +180,7 @@ final class PermissionManager: NSObject, ObservableObject {
      the user to System Settings.
      */
     func requestAccessibilityPermission() {
+        guard !refreshAccessibilityPermission() else { return }
         // Show system prompt and open settings
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
         AXIsProcessTrustedWithOptions(options)
@@ -269,41 +279,13 @@ final class PermissionManager: NSObject, ObservableObject {
     // MARK: - Automation Permission
     // ================================================================
     
-    /**
-     Checks if Automation (AppleEvents) permission is granted.
-     
-     IMPLEMENTATION:
-     There's no direct API to check Automation permission.
-     We try to send a simple AppleScript command and see if it fails.
-     
-     IMPORTANT: Automation permissions are per-target-app in macOS.
-     This checks permission to control "System Events" specifically,
-     which is what SuperSpaces needs for keyboard simulation.
-     
-     WHY "System Events":
-     - SuperSpaces uses AppleScript to simulate Control+Arrow keypresses
-     - This requires permission to control "System Events" app
-     - This is separate from controlling "Finder" or other apps
-     */
+    /// Preflight System Events without launching it or prompting for access.
     func checkAutomationPermission() -> Bool {
-        // Test permission to control "System Events" (needed for SuperSpaces)
-        // This is the specific permission that SuperSpaces requires
-        let script = NSAppleScript(source: """
-        tell application "System Events"
-            return name
-        end tell
-        """)
-        var error: NSDictionary?
-        script?.executeAndReturnError(&error)
-        
-        // If no error, permission is granted
-        // Error -1743 means permission denied
-        // Error -1728 means "System Events got an error: Can't get object"
-        if let error = error, let errorNumber = error[NSAppleScript.errorNumber] as? Int {
-            // -1743 is the specific "not authorized" error
-            return errorNumber != -1743
-        }
-        return true
+        let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.systemevents")
+        guard let address = target.aeDesc else { return false }
+        return AEDeterminePermissionToAutomateTarget(
+            address, AEEventClass(typeWildCard), AEEventID(typeWildCard), false
+        ) == noErr
     }
     
     /**

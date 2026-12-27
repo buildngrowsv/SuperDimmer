@@ -89,6 +89,10 @@ final class OverlayManager {
      One overlay covers the entire display.
      */
     private var displayOverlays: [CGDirectDisplayID: DimOverlayWindow] = [:]
+
+    /// The effective level can differ from the slider in Auto mode. Keep it
+    /// across an empty display list so a reconnect can restore full-screen dimming.
+    private var fullScreenDimLevel: CGFloat?
     
     /**
      Overlays for inactivity decay dimming (full-window overlays).
@@ -295,19 +299,7 @@ final class OverlayManager {
         // Only restore if we were active before
         guard isActive else { return }
         
-        // Restore all overlay types
-        for (_, overlay) in windowOverlays {
-            overlay.orderFront(nil)
-        }
-        for (_, overlay) in displayOverlays {
-            overlay.orderFront(nil)
-        }
-        for (_, overlay) in regionOverlays {
-            overlay.orderFront(nil)
-        }
-        for (_, overlay) in decayOverlays {
-            overlay.orderFront(nil)
-        }
+        showActiveOverlays()
         
         print("🌀 OverlayManager: Overlays restored after Space change")
     }
@@ -339,7 +331,10 @@ final class OverlayManager {
         if let existing = displayOverlays[displayID] {
             // Update existing overlay's dim level
             print("📺 Updating existing overlay dim level to \(dimLevel)")
-            existing.orderFrontRegardless()
+            existing.updatePosition(to: screen.frame, animated: false)
+            if !existing.isVisible {
+                existing.orderFrontRegardless()
+            }
             existing.setDimLevel(dimLevel, animated: true)
             return
         }
@@ -393,18 +388,9 @@ final class OverlayManager {
      Convenience method for enabling simple full-screen dimming mode.
      */
     func enableFullScreenDimming(dimLevel: CGFloat) {
-        print("📺 enableFullScreenDimming called with dimLevel: \(dimLevel)")
-        print("📺 Found \(NSScreen.screens.count) screen(s)")
-        
-        for screen in NSScreen.screens {
-            print("📺 Screen: \(screen.localizedName), frame: \(screen.frame)")
-            if let displayID = screen.displayID {
-                createFullScreenOverlay(for: displayID, dimLevel: dimLevel)
-            } else {
-                print("⚠️ Could not get displayID for screen: \(screen.localizedName)")
-            }
-        }
+        fullScreenDimLevel = dimLevel
         isActive = true
+        displayConfigurationChanged()
         print("📺 Full-screen dimming enabled on \(displayOverlays.count) display(s)")
     }
     
@@ -412,6 +398,7 @@ final class OverlayManager {
      Removes full-screen overlays from all displays.
      */
     func disableFullScreenDimming() {
+        fullScreenDimLevel = nil
         for displayID in displayOverlays.keys {
             removeFullScreenOverlay(for: displayID)
         }
@@ -463,6 +450,9 @@ final class OverlayManager {
      */
     func updateOverlay(for windowID: CGWindowID, bounds: CGRect, dimLevel: CGFloat, screen: NSScreen? = nil) {
         if let existing = windowOverlays[windowID] {
+            if !existing.isVisible && !isHiddenForSpaceChange {
+                existing.orderFrontRegardless()
+            }
             // Update existing overlay with smooth animation
             // FIX (Jan 8, 2026): Increased duration from 0.15s to 0.35s for smoother
             // active/inactive transitions when switching between windows
@@ -514,6 +504,7 @@ final class OverlayManager {
      It processes all decisions and updates overlays accordingly.
      */
     func applyDimmingDecisions(_ decisions: [DimmingDecision]) {
+        guard isActive, fullScreenDimLevel == nil, !isHiddenForSpaceChange else { return }
         // Track which windows have current decisions
         var activeWindowIDs = Set<CGWindowID>()
         
@@ -653,7 +644,7 @@ final class OverlayManager {
         // FIX (Feb 26, 2026): Don't apply region decisions when dimming is paused/stopped.
         // Same reasoning as the isActive guard in applyDecayDimming - prevents in-flight
         // analysis cycles from re-creating overlays after stop().
-        guard isActive else { return }
+        guard isActive, fullScreenDimLevel == nil, !isHiddenForSpaceChange else { return }
         
         // THREAD SAFETY: Lock before any dictionary access
         overlayLock.lock()
@@ -975,6 +966,8 @@ final class OverlayManager {
                 overlayLogger.warning("applyDecayDimming: self was deallocated")
                 return
             }
+            guard self.isActive, self.fullScreenDimLevel == nil, !self.isHiddenForSpaceChange,
+                  SettingsManager.shared.detectionMode == .perRegion else { return }
             
             // CRASH FIX (Jan 9, 2026): Wrap entire block in autoreleasepool
             // The EXC_BAD_ACCESS was happening during main run loop's autorelease pool drain.
@@ -1182,6 +1175,7 @@ final class OverlayManager {
      - Major configuration change
      */
     func removeAllOverlays() {
+        fullScreenDimLevel = nil
         // CRASH FIX (Jan 21, 2026): NEVER call overlay.close() - use safeHideOverlay()
         // Calling close() causes EXC_BAD_ACCESS crashes in Core Animation
         
@@ -1221,6 +1215,9 @@ final class OverlayManager {
      Animates the transition on all overlays simultaneously.
      */
     func updateAllOverlayLevels(_ dimLevel: CGFloat) {
+        if fullScreenDimLevel != nil {
+            fullScreenDimLevel = dimLevel
+        }
         for (_, overlay) in windowOverlays {
             overlay.setDimLevel(dimLevel, animated: true)
         }
@@ -1302,16 +1299,30 @@ final class OverlayManager {
      Shows all previously hidden overlays.
      */
     func showAllOverlays() {
-        for (_, overlay) in windowOverlays {
-            overlay.orderFront(nil)
-        }
-        for (_, overlay) in displayOverlays {
-            overlay.orderFront(nil)
-        }
-        for (_, overlay) in regionOverlays {
-            overlay.orderFront(nil)
-        }
         isActive = true
+        guard !isHiddenForSpaceChange else { return }
+        showActiveOverlays()
+    }
+
+    private func showActiveOverlays() {
+        // Adaptive overlays can still be cached during a full-screen fallback.
+        if fullScreenDimLevel != nil {
+            displayConfigurationChanged()
+            return
+        }
+        switch SettingsManager.shared.detectionMode {
+        case .perWindow:
+            for overlay in windowOverlays.values {
+                overlay.orderFront(nil)
+            }
+        case .perRegion:
+            for overlay in regionOverlays.values {
+                overlay.orderFront(nil)
+            }
+            for overlay in decayOverlays.values {
+                overlay.orderFront(nil)
+            }
+        }
     }
     
     // ================================================================
@@ -1940,11 +1951,10 @@ final class OverlayManager {
             print("🖥️ Removed overlay for disconnected display \(displayID)")
         }
         
-        // Update positions for remaining display overlays
-        for (displayID, overlay) in displayOverlays {
-            if let screen = screenForDisplay(displayID) {
-                overlay.updatePosition(to: screen.frame)
-            }
+        // While paused or changing Spaces, defer additions until the next show.
+        guard isActive, !isHiddenForSpaceChange, let dimLevel = fullScreenDimLevel else { return }
+        for displayID in currentDisplayIDs {
+            createFullScreenOverlay(for: displayID, dimLevel: dimLevel)
         }
     }
     

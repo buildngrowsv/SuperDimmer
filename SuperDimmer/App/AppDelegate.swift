@@ -235,9 +235,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // ============================================================
         // Step 2: Initialize Permission Manager (use singleton)
         // ============================================================
-        // This checks current permission states without requesting
+        // The singleton checks permission states during initialization.
         permissionManager = PermissionManager.shared
-        permissionManager?.checkAllPermissions()
         print("✓ PermissionManager ready")
         
         // ============================================================
@@ -286,14 +285,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // ============================================================
         // Step 4: Observe live access before starting any saved dimming mode.
         // Full-screen dimming is available without Screen Recording.
-        permissionManager?.$screenRecordingGranted
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] granted in
-                self?.screenRecordingPermissionChanged(granted: granted)
-            }
-            .store(in: &cancellables)
+        setupPermissionObservers()
 
         // ============================================================
         // Step 5: Setup settings observers
@@ -391,11 +383,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         guard let permissions = permissionManager else { return }
         permissionRetry?.cancel()
-        guard !permissions.refreshScreenRecordingPermission() else { return }
+        let screenGranted = permissions.refreshScreenRecordingPermission()
+        let accessibilityGranted = permissions.refreshAccessibilityPermission()
+        guard !screenGranted || !accessibilityGranted else { return }
 
         // System Settings can finish applying a grant just after activation.
         let retry = DispatchWorkItem { [weak permissions] in
             permissions?.refreshScreenRecordingPermission()
+            permissions?.refreshAccessibilityPermission()
         }
         permissionRetry = retry
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
@@ -441,10 +436,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         print("✓ DimmingCoordinator initialized (call start() to begin)")
     }
     
+    private func setupPermissionObservers() {
+        permissionManager?.$screenRecordingGranted
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] granted in
+                self?.screenRecordingPermissionChanged(granted: granted)
+            }
+            .store(in: &cancellables)
+
+        permissionManager?.$accessibilityGranted
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] granted in
+                guard self?.dimmingCoordinator?.isRunning == true else { return }
+                let observer = AccessibilityFocusObserver.shared
+                // Only an active intelligent session installs a focus callback.
+                guard observer.onFocusChanged != nil else { return }
+                if granted {
+                    observer.startObserving()
+                } else {
+                    observer.stopObserving()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
     /// Keep the chosen mode and the user's pause/off state across access changes.
     func screenRecordingPermissionChanged(granted: Bool) {
         dimmingCoordinator?.applyScreenRecordingChange(granted: granted)
-        menuBarController?.updateIconForCurrentState()
     }
 
     // ================================================================
